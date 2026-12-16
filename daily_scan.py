@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""每日一次的无头扫描（定时任务用）。
+
+和网页「扫一遍全部」走同一套 /api/search + /api/enrich：
+  - 默认 3 个关键词，每个搜 1 次（点赞≥300、仅带链接、近 90 天）
+  - 先免费 RDAP 查年龄；只有新站（≤30 天）/ 年龄未知 / 平台子域名才查流量
+  - 结果写到 runs/YYYY-MM-DD.json，费用打到 stdout
+
+用法：
+  python3 daily_scan.py
+"""
+import concurrent.futures
+import datetime
+import json
+import os
+import sys
+import threading
+import urllib.parse
+import urllib.request
+from http.server import ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import server  # noqa: E402  (导入时读 key 与落盘缓存)
+
+KEYWORDS = ["just launched", "just shipped", "introducing"]
+MIN_FAVES = 300
+DAYS = 90
+MAX_AGE_DAYS = 0
+RUNS_DIR = os.path.join(HERE, "runs")
+ENRICH_WORKERS = 4
+
+
+def _get_json(opener, url, timeout=180):
+    with opener.open(url, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _enrich(opener, base, host):
+    q = urllib.parse.urlencode({
+        "host": host, "whois": "1", "traffic": "1",
+        "max_age_days": str(MAX_AGE_DAYS),
+    })
+    try:
+        return _get_json(opener, f"{base}/api/enrich?{q}")
+    except Exception as e:
+        return {"__error": f"{type(e).__name__}: {e}"}
+
+
+def _is_fresh(d):
+    """和前端 isLinkFresh 的年龄判定保持一致（平台子域名另看流量是否起量）。"""
+    age = d.get("age_days")
+    if age is not None and age <= 30:
+        return True
+    t = d.get("traffic") or {}
+    if d.get("platform") and t.get("status") == "ok":
+        s = t.get("series") or []
+        if s and s[-1].get("visits", 0) > (s[0].get("visits") or 0):
+            return True
+    return False
+
+
+def _fmt_money(x):
+    return f"${x:.4f}" if x is not None else "$?"
+
+
+def main():
+    started = datetime.datetime.now().astimezone()
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    try:
+        searches = []
+        tweets = []
+        hosts = []
+        seen_hosts = set()
+
+        for kw in KEYWORDS:
+            params = urllib.parse.urlencode({
+                "query": kw, "min_faves": str(MIN_FAVES), "links": "1",
+                "days": str(DAYS), "max_age_days": str(MAX_AGE_DAYS),
+            })
+            try:
+                j = _get_json(opener, f"{base}/api/search?{params}")
+            except Exception as e:
+                j = {"error": f"{type(e).__name__}: {e}"}
+            if j.get("error"):
+                searches.append({"query": kw, "count": 0, "cost_usd": 0.0,
+                                 "error": str(j.get("message") or j["error"])[:300]})
+                continue
+            results = j.get("results") or []
+            searches.append({"query": kw, "count": len(results),
+                             "cost_usd": j.get("cost_usd") or 0.0})
+            for t in results:
+                t["query"] = kw
+                tweets.append(t)
+                for l in t.get("links") or []:
+                    h = l.get("host") or l.get("domain")
+                    if h and h not in seen_hosts:
+                        seen_hosts.add(h)
+                        hosts.append(h)
+
+        enriched = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=ENRICH_WORKERS) as ex:
+            futs = {ex.submit(_enrich, opener, base, h): h for h in hosts}
+            for fut in concurrent.futures.as_completed(futs):
+                h = futs[fut]
+                try:
+                    enriched[h] = fut.result()
+                except Exception as e:
+                    enriched[h] = {"__error": f"{type(e).__name__}: {e}"}
+
+        # 把 enrich 结果并回每条推文的链接里
+        for t in tweets:
+            for l in t.get("links") or []:
+                e = enriched.get(l.get("host") or l.get("domain")) or {}
+                if not e.get("__error"):
+                    l.pop("pending", None)
+                    for k in ("created", "age_days", "age_unreliable",
+                              "qualified", "traffic", "platform"):
+                        if k in e:
+                            l[k] = e[k]
+
+        search_cost = sum(float(s.get("cost_usd") or 0) for s in searches)
+        traffic_cost = sum(float(e.get("cost_usd") or 0) for e in enriched.values())
+        total_cost = search_cost + traffic_cost
+
+        domain_list = []
+        for h in hosts:
+            e = enriched.get(h) or {}
+            domain_list.append({
+                "host": h,
+                "domain": e.get("domain"),
+                "platform": e.get("platform"),
+                "created": e.get("created"),
+                "age_days": e.get("age_days"),
+                "age_unreliable": e.get("age_unreliable"),
+                "fresh": _is_fresh(e),
+                "traffic": e.get("traffic"),
+                "cost_usd": e.get("cost_usd") or 0.0,
+                "error": e.get("__error") or e.get("reason"),
+            })
+        domain_list.sort(key=lambda d: (d["age_days"] is None, d["age_days"] or 0))
+
+        run = {
+            "date": started.date().isoformat(),
+            "started_at": started.isoformat(timespec="seconds"),
+            "keywords": KEYWORDS,
+            "params": {"min_faves": MIN_FAVES, "links": True, "days": DAYS},
+            "cost_usd": {"search": round(search_cost, 6),
+                         "traffic": round(traffic_cost, 6),
+                         "total": round(total_cost, 6)},
+            "counts": {"tweets": len(tweets), "domains": len(hosts),
+                       "new_domains": sum(1 for d in domain_list if d["fresh"])},
+            "searches": searches,
+            "domains": domain_list,
+            "tweets": tweets,
+        }
+        os.makedirs(RUNS_DIR, exist_ok=True)
+        path = os.path.join(RUNS_DIR, f"{run['date']}.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(run, f, ensure_ascii=False, indent=1)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    # ---- stdout 摘要（定时任务靠它汇报）----
+    print(f"Twitter Trend Radar · {run['date']}")
+    print(f"关键词 {len(KEYWORDS)} 个 · 推文 {len(tweets)} 条 · 域名 {len(hosts)} 个")
+    print(f"本轮花费 {_fmt_money(total_cost)}"
+          f"（搜索 {_fmt_money(search_cost)} + 流量 {_fmt_money(traffic_cost)}）")
+    errs = [s for s in searches if s.get("error")]
+    if errs:
+        print("搜索失败：" + " | ".join(f"{s['query']}: {s['error']}" for s in errs))
+    fresh = [d for d in domain_list if d["fresh"]]
+    print(f"新站 {len(fresh)} 个：")
+    for d in fresh:
+        t = d.get("traffic") or {}
+        extra = ""
+        if t.get("status") == "ok":
+            extra = f" · 月访问 {t.get('latest_visits', 0):,}"
+        elif t.get("status") == "skipped":
+            extra = " · 未查流量"
+        elif t.get("status") == "failed":
+            extra = f" · 流量失败({t.get('reason', '')[:60]})"
+        age = f"{d['age_days']}天" if d.get("age_days") is not None else "年龄未知"
+        print(f"  - {d.get('domain') or d['host']} · {age}{extra}")
+    print(f"报告：{path}")
+
+
+if __name__ == "__main__":
+    main()

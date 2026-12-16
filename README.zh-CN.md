@@ -21,8 +21,10 @@
 - **精准筛选**：X 高级搜索语法 `filter:links` + 点赞下限 + 时间窗（`since:`），
   只看最近发布、带外链、有一定互动的推文。
 - **灰名单**：自动跳过 google / youtube / github / openai 等主流大站（它们不可能是「新站」）。
-- **域名年龄**：whois 反查注册时间，标注「新 / 较新 / 老」。查不到注册日期的（很多 `.ai/.io/.app`
-  注册局不公开）标「年龄未知」，**不会误杀**，改看流量判断。
+- **域名年龄**：免费 RDAP（IANA bootstrap）反查注册时间，标注「新 / 较新 / 老」。
+  查不到注册日期的（`.me/.gg/.li` 等少数后缀没有 RDAP）标「年龄未知」，**不会误杀**，改看流量判断。
+- **先年龄后流量**：年龄免费；只有新站（≤30 天）、年龄未知、平台子域名才查流量，老域名不查。
+- **本轮花费**：界面显示本轮搜索 + 流量的花费；搜索取 AISA 响应头，流量取 `Credits-Charged`。
 - **近三月流量**：柱状图显示流量趋势，一眼看出是不是正在起量（如 0 → 0 → 200万）。
 - **平台子域名识别**：`xxx.vercel.app` / `xxx.lovable.app` 等，主域名年龄无意义，自动改看流量。
 - **即时重筛**：结果全留在前端，改「域名最大天龄」档位时瞬时显示/隐藏，不重新请求。
@@ -33,10 +35,10 @@
 ## 架构
 
 ```
-浏览器 (index.html)  ──>  本地代理 (server.py)  ──>  三个外部 API
-   雷达控制台 UI            持有 key / 绕过 CORS        ├─ AISA           Twitter 搜索
-   实时渲染 / 筛选          whois + 流量 + 缓存          ├─ query.domains  域名注册时间
-                                                       └─ aitdk          域名流量
+浏览器 (index.html)  ──>  本地代理 (server.py)  ──>  外部 API
+   雷达控制台 UI            持有 key / 绕过 CORS        ├─ AISA          Twitter 搜索（约 $0.003/次）
+   实时渲染 / 筛选          RDAP + 流量 + 落盘缓存      ├─ IANA RDAP     域名注册时间（免费）
+                                                       └─ aitdk/TabAPI  域名流量（约 $0.003/域名）
 ```
 
 - `server.py`：零第三方依赖的本地 HTTP 服务，既当静态服务器（提供网页），又当 API 代理。
@@ -52,9 +54,8 @@
 |------|------|---------|---------|
 | Twitter 搜索 | AISA Twitter Autopilot | **必需** | https://aisa.one/skills/twitter-autopilot?utm_source=twitter&utm_medium=text&utm_campaign=gefei |
 | 域名流量 | aitdk | 可选 | https://aitdk.com |
-| 域名注册时间 | query.domains | 可选 | https://query.domains |
 
-> 只配 AISA key 也能跑，只是没有流量图、域名显示「年龄未知」。
+> 只配 AISA key 也能跑：年龄照样有（RDAP 免费），只是没有流量图。域名年龄不再需要 query.domains。
 
 ### 2. 配置（二选一）
 
@@ -70,8 +71,10 @@ cp .env.example .env
 ```bash
 export AISA_API_KEY="你的key"
 export AITDK_API_KEY="你的key"          # 可选
-export QUERY_DOMAINS_KEY="你的key"      # 可选
 ```
+
+也可以不建 `.env`：把 `AISA_API_KEY` / `AITDK_API_KEY` 存进 macOS 登录钥匙串（account = `$USER`），
+`server.py` 会自动读。
 
 ### 3. 运行
 
@@ -94,6 +97,24 @@ python3 server.py
 5. 命中的推文实时铺出来，年龄标签和流量柱状图陆续补充；
    绿色边框 = 新站（≤30天）或平台子域名流量在涨。
 6. 随时改「域名最大天龄」档位，结果即时增减，不重新请求。
+7. 右上「本轮花费」显示这一轮花了多少（鼠标悬停看搜索 / 流量明细）。
+
+---
+
+## 每天怎么跑
+
+```bash
+python3 daily_scan.py
+```
+
+默认只跑 3 个关键词（`just launched` / `just shipped` / `introducing`），筛选是点赞 ≥300、
+仅带链接、近 90 天。先免费查 RDAP 年龄，只给新站（≤30 天）/ 年龄未知 / 平台子域名查流量。
+结果写到 `runs/YYYY-MM-DD.json`，stdout 打出本轮花费。
+
+推荐每天手动或定时跑一次这个脚本。**不要一直开自动巡逻**：30 秒一次 = 120 次搜索/小时 ≈ $0.36/小时起。
+
+费用参考（2026-12 实测）：搜索 $0.003/次；流量 $0.003/域名（默认 3 个月）。
+只配 AISA key 时一轮 3 个词 ≈ $0.009；域名/流量缓存落盘在 `.cache.json`，重复域名不重复扣。
 
 ---
 
@@ -103,17 +124,17 @@ python3 server.py
 |------|------|------|
 | `AISA_API_KEY` | Twitter 搜索 key（必需） | — |
 | `AITDK_API_KEY` | 域名流量 key（可选） | — |
-| `QUERY_DOMAINS_KEY` | 域名注册时间 key（可选） | — |
 | `PORT` | 监听端口 | `8787` |
-| `AISA_BASE` / `AITDK_BASE` / `QUERY_DOMAINS_BASE` | 各 API base（自建代理才需改） | 官方地址 |
+| `AISA_BASE` / `AITDK_BASE` | 各 API base（自建代理才需改） | 官方地址 |
 
 灰名单和部署平台后缀清单写在 `server.py` 顶部的 `GREYLIST` / `PLATFORM_SUFFIXES`，可自行增减。
+密钥优先级：环境变量 > `.env` > macOS 登录钥匙串里的同名条目。
 
 ---
 
 ## 安全说明
 
-- 所有 key 从环境变量 / `.env` 读取，**代码里不含任何 key**。
+- 所有 key 从环境变量 / `.env` / macOS 登录钥匙串读取，**代码里不含任何 key**。
 - `.env` 已被 `.gitignore` 忽略，不会误提交。
 - key 只存在本地代理进程，前端网页和浏览器都接触不到。
 - 如果你 fork 后改动过代码，提交前请再 `git grep` 一遍确认没有把 key 写进去。

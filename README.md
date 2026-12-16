@@ -26,9 +26,13 @@ emerging products, tools, and sites *before* Google Trends catches up.
   window (`since:`). Only recent, link-bearing, engaged tweets.
 - **Greylist** — automatically skips major sites (google / youtube / github / openai …) that
   can never be the "new site" you're hunting.
-- **Domain age** — whois lookup tags each domain *new / recent / old*. TLDs that don't expose
-  a creation date (many `.ai/.io/.app`) are marked *age unknown* and **are not discarded** —
-  traffic decides instead.
+- **Domain age** — free RDAP (IANA bootstrap) tags each domain *new / recent / old*. TLDs
+  that don't expose a creation date (`.me/.gg/.li` …) are marked *age unknown* and **are not
+  discarded** — traffic decides instead.
+- **Age first, traffic second** — age is free; only new sites (≤30 days), unknown-age
+  domains and platform subdomains get a paid traffic lookup. Old domains are skipped.
+- **Round cost** — the UI shows what this round cost (search from the AISA response header,
+  traffic from `Credits-Charged`).
 - **Recent traffic** — a bar chart of the last three months, so a ramp (e.g. 0 → 0 → 2M) is
   obvious at a glance.
 - **Platform subdomains** — `xxx.vercel.app` / `xxx.lovable.app` etc.: the root domain's age
@@ -43,10 +47,10 @@ emerging products, tools, and sites *before* Google Trends catches up.
 ## Architecture
 
 ```
-Browser (index.html)  ──>  Local proxy (server.py)  ──>  Three external APIs
-   radar console UI           holds keys / bypasses CORS    ├─ AISA           Twitter search
-   live render / filter       whois + traffic + cache       ├─ query.domains  domain reg. date
-                                                            └─ aitdk          domain traffic
+Browser (index.html)  ──>  Local proxy (server.py)  ──>  External APIs
+   radar console UI           holds keys / bypasses CORS    ├─ AISA          Twitter search (~$0.003/call)
+   live render / filter       RDAP + traffic + disk cache    ├─ IANA RDAP     domain reg. date (free)
+                                                             └─ aitdk/TabAPI  domain traffic (~$0.003/domain)
 ```
 
 - `server.py` — a zero-dependency local HTTP server that is both a static server (serves the
@@ -63,10 +67,9 @@ Browser (index.html)  ──>  Local proxy (server.py)  ──>  Three external 
 |---------|---------|----------|-------|
 | Twitter search | AISA Twitter Autopilot | **Yes** | https://aisa.one/skills/twitter-autopilot?utm_source=twitter&utm_medium=text&utm_campaign=gefei |
 | Domain traffic | aitdk | Optional | https://aitdk.com |
-| Domain reg. date | query.domains | Optional | https://query.domains |
 
-> It runs with just the AISA key — you'll simply have no traffic charts, and domains show
-> "age unknown".
+> It runs with just the AISA key: ages still work (RDAP is free), you'll simply have no traffic
+> charts. query.domains is no longer needed.
 
 ### 2. Configure (pick one)
 
@@ -82,8 +85,10 @@ cp .env.example .env
 ```bash
 export AISA_API_KEY="your_key"
 export AITDK_API_KEY="your_key"          # optional
-export QUERY_DOMAINS_KEY="your_key"      # optional
 ```
+
+You can also skip `.env`: put `AISA_API_KEY` / `AITDK_API_KEY` in the macOS login keychain
+(account = `$USER`) and `server.py` picks them up.
 
 ### 3. Run
 
@@ -108,6 +113,26 @@ Open the URL printed in the terminal (default http://127.0.0.1:8787) and start s
 5. Matching tweets stream in; age tags and traffic charts fill in progressively. A green
    border = new site (≤30 days) or a platform subdomain whose traffic is rising.
 6. Change "max domain age" anytime — results adjust instantly, no re-query.
+7. "本轮花费" (round cost) shows what this round spent; hover for the search / traffic split.
+
+---
+
+## Run once a day
+
+```bash
+python3 daily_scan.py
+```
+
+Three default keywords (`just launched` / `just shipped` / `introducing`), 300+ likes, links
+only, last 90 days. Free RDAP age first; only new (≤30 days) / unknown-age / platform
+domains get traffic. Writes `runs/YYYY-MM-DD.json` and prints the round cost.
+
+Run this once a day (manually or on a schedule). **Do not leave auto-patrol on**: one search
+every 30 s = 120 searches/hour ≈ $0.36/hour and up.
+
+Prices (measured 2026-12): search $0.003/call; traffic $0.003/domain for 3 months.
+With only the AISA key, 3 keywords ≈ $0.009/round. Domain caches persist in `.cache.json`,
+so repeated domains aren't paid for twice.
 
 ---
 
@@ -117,18 +142,18 @@ Open the URL printed in the terminal (default http://127.0.0.1:8787) and start s
 |----------|-------------|---------|
 | `AISA_API_KEY` | Twitter search key (required) | — |
 | `AITDK_API_KEY` | Domain traffic key (optional) | — |
-| `QUERY_DOMAINS_KEY` | Domain registration-date key (optional) | — |
 | `PORT` | Listen port | `8787` |
-| `AISA_BASE` / `AITDK_BASE` / `QUERY_DOMAINS_BASE` | API bases (only if self-hosting a proxy) | official |
+| `AISA_BASE` / `AITDK_BASE` | API bases (only if self-hosting a proxy) | official |
 
 The greylist and deployment-platform suffix list live at the top of `server.py`
 (`GREYLIST` / `PLATFORM_SUFFIXES`) — edit them as you like.
+Key lookup order: environment variables > `.env` > macOS login keychain (same name).
 
 ---
 
 ## Security
 
-- All keys are read from environment variables / `.env`. **No keys are stored in the code.**
+- All keys are read from environment variables / `.env` / the macOS login keychain. **No keys are stored in the code.**
 - `.env` is ignored by `.gitignore`, so it won't be committed by accident.
 - Keys live only in the local proxy process; the web page and browser never see them.
 - If you fork and modify the code, `git grep` once before committing to make sure no key

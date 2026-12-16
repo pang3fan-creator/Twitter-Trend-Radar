@@ -308,6 +308,7 @@
     <div class="stat"><b id="s_fresh" class="ok">0</b><span>新站 ≤30天</span></div>
     <div class="stat"><b id="s_cycles" class="accent">0</b><span>已扫描轮次</span></div>
     <div class="stat"><b id="s_domains">0</b><span>去重域名</span></div>
+    <div class="stat"><b id="s_cost" class="accent">$0.0000</b><span>本轮花费</span></div>
   </div>
 
   <div class="filterbar" id="filterbar" style="display:none"></div>
@@ -348,6 +349,29 @@ const queryCounts = {};   // 每个关键词命中多少条
 let activeFilter = null;  // 当前来源筛选（null = 全部）
 let cycles = 0, totalHits = 0, freshHits = 0;
 let autoTimer = null, running = false;
+
+// ===== 本轮花费：搜索取 AISA 响应头成本，流量取 enrich 返回的 cost_usd =====
+// enrich 是异步的，用 epoch 把晚到的响应记回发起它的那一轮。
+let costEpoch = 0;
+const costs = {0:{search:0, traffic:0}};
+function newCostRound(){
+  costEpoch++;
+  costs[costEpoch] = {search:0, traffic:0};
+  renderCost();
+}
+function addCost(usd, kind, epoch){
+  if(!(usd>0)) return;
+  const c = costs[epoch==null ? costEpoch : epoch];
+  if(!c) return;
+  c[kind] += usd;
+  if(epoch==null || epoch===costEpoch) renderCost();
+}
+function renderCost(){
+  const c = costs[costEpoch] || {search:0, traffic:0};
+  const el = $("#s_cost");
+  el.textContent = "$" + (c.search + c.traffic).toFixed(4);
+  el.title = `搜索 $${c.search.toFixed(4)} + 流量 $${c.traffic.toFixed(4)}`;
+}
 
 // ===== 关键词池 =====
 // 默认池用"发布信号词"——别人刚发布新产品时会说的话。
@@ -465,6 +489,7 @@ function fmtVisits(n){
 
 function trafficBlock(t){
   if(!t) return "";
+  if(t.status==="skipped") return `<div class="traffic none">老域名，未查流量</div>`;
   if(t.status==="failed"){
     const why = t.reason? `<span class="treason">（${esc(t.reason)}）</span>` : "";
     return `<div class="traffic none warn">流量：本轮查询失败，下次扫描会自动重试 ${why}</div>`;
@@ -638,6 +663,7 @@ async function enrichCard(cardId, src){
   await Promise.all(item.links.map(async (l,i)=>{
     const e = await enqueueEnrich(l.host||l.domain, cap);
     if(e && !e.__error){
+      addCost(e.cost_usd, "traffic", src.epoch);
       Object.assign(l, {
         domain:e.domain||l.domain, platform:e.platform,
         created:e.created, age_days:e.age_days,
@@ -754,7 +780,9 @@ async function scanOne(q){
       cycles++; $("#s_cycles").textContent=cycles;
       const stamp=new Date().toLocaleTimeString();
       const src={ query:q, min_faves:$("#minfaves").value||"0",
-        links:$("#links").value, max_age:$("#maxage").value, cycle:cycles, stamp:stamp };
+        links:$("#links").value, max_age:$("#maxage").value, cycle:cycles, stamp:stamp,
+        epoch:costEpoch };
+      addCost(j.cost_usd, "search", costEpoch);
       let added=0;
       (j.results||[]).forEach(it=>{
         if(it.id && seenIds.has(it.id)) return;
@@ -779,6 +807,7 @@ async function scanAll(){
   if(running) return;
   if(!keywords.length){ log.innerHTML=`<span class="err">关键词池是空的，先加几个词</span>`; return; }
   running=true; setScan(true); $("#run").disabled=true;
+  newCostRound();
   const total=keywords.length;
   for(let i=0;i<keywords.length;i++){
     $("#cyclelabel").textContent=`扫描中 ${i+1}/${total}…`;
@@ -792,6 +821,7 @@ async function scanAll(){
 async function scanNext(){
   if(running || !keywords.length) return;
   running=true; setScan(true);
+  newCostRound();
   const q=keywords[rrIndex % keywords.length];
   rrIndex=(rrIndex+1)%keywords.length;
   $("#cyclelabel").textContent="自动巡逻中";
@@ -807,6 +837,7 @@ $("#clear").onclick=()=>{
   activeFilter=null; refreshFilterBar();
   totalHits=0; freshHits=0; cycles=0; rrIndex=0;
   ["s_total","s_fresh","s_cycles","s_domains"].forEach(i=>$("#"+i).textContent="0");
+  newCostRound();
   empty.style.display="block"; log.textContent="";
 };
 

@@ -14,3 +14,8 @@ venv/
 .idea/
 .vscode/
 *.log
+
+# 运行缓存与每日报告（本地数据，不提交）
+.cache.json
+.cache.json.tmp
+runs/
