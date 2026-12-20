@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """每日一次的无头扫描（定时任务用）。
 
-和网页「扫一遍全部」走同一套 /api/search + /api/enrich：
-  - 默认 3 个关键词，每个搜 1 次（点赞≥300、仅带链接、近 90 天）
-  - 先免费 RDAP 查年龄；只有新站（≤30 天）/ 年龄未知 / 平台子域名才查流量
-  - 结果写到 runs/YYYY-MM-DD.json，费用打到 stdout
+搜索走 x_search.js（ego-browser 的 X 网页版搜索，AISA Twitter API 已停服）：
+  - 默认 3 个关键词，每个取最新约 20 条（点赞≥300、仅带链接、近 90 天）
+  - 读 runs/YYYY-MM-DD-xsearch.json；先免费 RDAP 查年龄；
+    只有新站（≤30 天）/ 年龄未知 / 平台子域名才查流量
+  - 结果写到 runs/YYYY-MM-DD.json
 
-用法：
+用法（先跑 x_search.js）：
+  ego-browser nodejs < x_search.js
   python3 daily_scan.py
 """
 import concurrent.futures
@@ -64,35 +66,73 @@ def _fmt_money(x):
     return f"${x:.4f}" if x is not None else "$?"
 
 
+def _build_links(urls):
+    """X 搜来的展开 URL → 和以前 /api/search 一样的 links 对象（灰名单、最多 3 个）。"""
+    out, seen = [], set()
+    for u in urls:
+        host = (urllib.parse.urlparse(u).netloc or "").lower().split(":")[0]
+        if not host or host == "t.co":
+            continue
+        if "twitter.com" in host or "x.com" in host:
+            continue
+        if server.is_greylisted(host):
+            continue
+        plat, sub = server.platform_of(host)
+        key = sub if plat else server.root_domain(host)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"url": u, "host": host,
+                    "domain": sub if plat else server.root_domain(host),
+                    "platform": plat, "pending": True})
+        if len(out) >= 3:
+            break
+    return out
+
+
 def main():
     started = datetime.datetime.now().astimezone()
+    date_str = started.date().isoformat()
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     try:
+        xpath = os.path.join(RUNS_DIR, f"{date_str}-xsearch.json")
+        if not os.path.exists(xpath):
+            print(f"缺 X 搜索数据：{xpath}")
+            print("先跑：ego-browser nodejs < x_search.js")
+            return 1
+        with open(xpath, "r", encoding="utf-8") as f:
+            xs = json.load(f)
+
         searches = []
         tweets = []
         hosts = []
         seen_hosts = set()
 
-        for kw in KEYWORDS:
-            params = urllib.parse.urlencode({
-                "query": kw, "min_faves": str(MIN_FAVES), "links": "1",
-                "days": str(DAYS), "max_age_days": str(MAX_AGE_DAYS),
-            })
-            try:
-                j = _get_json(opener, f"{base}/api/search?{params}")
-            except Exception as e:
-                j = {"error": f"{type(e).__name__}: {e}"}
-            if j.get("error"):
-                searches.append({"query": kw, "count": 0, "cost_usd": 0.0,
-                                 "error": str(j.get("message") or j["error"])[:300]})
-                continue
-            results = j.get("results") or []
-            searches.append({"query": kw, "count": len(results),
-                             "cost_usd": j.get("cost_usd") or 0.0})
+        for q in xs.get("queries") or []:
+            kw = q.get("keyword") or q.get("query") or ""
+            results = []
+            for t in q.get("tweets") or []:
+                links = _build_links(t.get("links") or [])
+                if not links:
+                    continue
+                results.append({
+                    "id": t.get("id"),
+                    "text": t.get("text") or "",
+                    "created_at": t.get("created_at") or "",
+                    "likes": t.get("likes") or 0,
+                    "retweets": t.get("retweets") or 0,
+                    "replies": t.get("replies") or 0,
+                    "views": t.get("views") or 0,
+                    "author_name": t.get("author_name") or "",
+                    "author_handle": t.get("author_handle") or "",
+                    "url": t.get("url") or f"https://x.com/i/status/{t.get('id')}",
+                    "links": links,
+                })
+            searches.append({"query": kw, "count": len(results), "cost_usd": 0.0})
             for t in results:
                 t["query"] = kw
                 tweets.append(t)
@@ -145,10 +185,12 @@ def main():
         domain_list.sort(key=lambda d: (d["age_days"] is None, d["age_days"] or 0))
 
         run = {
-            "date": started.date().isoformat(),
+            "date": date_str,
             "started_at": started.isoformat(timespec="seconds"),
             "keywords": KEYWORDS,
             "params": {"min_faves": MIN_FAVES, "links": True, "days": DAYS},
+            "search_source": "x.com via ego-browser",
+            "xsearch_file": xpath,
             "cost_usd": {"search": round(search_cost, 6),
                          "traffic": round(traffic_cost, 6),
                          "total": round(total_cost, 6)},
