@@ -2,25 +2,27 @@
 // 用法（在项目目录）：ego-browser nodejs < x_search.js
 // 产出：runs/YYYY-MM-DD-xsearch.json
 //
-// 3 个默认关键词，用和以前一样的查询条件，另加 lang:en（英文社区）：
-// lang:en filter:links min_faves:300 since:<90天前>。
-// X 的搜索结果页（最新）首屏只渲染几条，这里滚动累积到 20 条；每条含正文、作者、
+// 默认 10 个关键词，查询条件：lang:en filter:links min_faves:300 since:<24小时前的日期>，
+// 按「热门」排序（f=top）。X 的搜索结果页首屏只渲染几条，这里滚动累积到 20 条；每条含正文、作者、
 // 互动数、时间、以及解析后的外链 URL（t.co → 最终地址）。
 
 const fs = await import("node:fs/promises");
 
 const ROOT = "/Volumes/workspace/5-MyRadar/Twitter-Trend-Radar";
-const KEYWORDS = ["just launched", "just shipped", "introducing"];
+const KEYWORDS = [
+  "just launched", "just shipped", "introducing",
+  "we built", "now live", "launching today",
+  "side project", "just released", "we made", "built with",
+];
 const MIN_FAVES = 300;
-const DAYS = 90;
 const TARGET = 20;       // 每个词最多收 20 条（和 AISA 以前一页返回 20 条同量级）
 const MAX_SCROLLS = 12;
 
 const now = new Date();
 const pad = (n) => String(n).padStart(2, "0");
 const dateStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-const sinceD = new Date(now.getFullYear(), now.getMonth(), now.getDate() - DAYS);
-const sinceStr = `${sinceD.getFullYear()}-${pad(sinceD.getMonth() + 1)}-${pad(sinceD.getDate())}`;
+// X 的 since: 是日期粒度（UTC），取 24 小时前的日期
+const sinceStr = new Date(now.getTime() - 24 * 3600 * 1000).toISOString().slice(0, 10);
 
 function makeQuery(kw) {
   let q = kw;
@@ -48,8 +50,8 @@ const scrape = () => {
     const label = labels.find((s) => /(点赞|likes?)/i.test(s)) || "";
     const lines = a.innerText.split("\n").map((s) => s.trim()).filter(Boolean);
     const dateText =
-      lines.find((s) => /^\d{1,2}月\d{1,2}日$/.test(s)) ||
       lines.find((s) => /^(\d+\s*(分钟|秒|小时|天)|昨天|前天)$/.test(s)) ||
+      lines.find((s) => /^\d{1,2}月\d{1,2}日$/.test(s)) ||
       "";
     const tcos = [...new Set(hrefs.filter((h) => h.startsWith("https://t.co/")))];
     out.push({
@@ -127,7 +129,7 @@ const queries = [];
 try {
   for (const kw of KEYWORDS) {
     const query = makeQuery(kw);
-    const url = "https://x.com/search?q=" + encodeURIComponent(query) + "&src=typed_query&f=live";
+    const url = "https://x.com/search?q=" + encodeURIComponent(query) + "&src=typed_query&f=top";
     await page.goto(url, { timeout: 60000 });
     try {
       await page.waitForFunction(() => document.querySelectorAll("article").length > 0, undefined, { timeout: 30000 });
@@ -187,7 +189,9 @@ try {
     date: dateStr,
     fetched_at: new Date().toISOString(),
     source: "x.com search via ego-browser",
+    keywords: KEYWORDS,
     since: sinceStr,
+    sort: "top",
     min_faves: MIN_FAVES,
     queries,
   };
