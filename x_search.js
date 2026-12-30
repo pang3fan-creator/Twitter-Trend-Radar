@@ -2,17 +2,21 @@
 // 用法（在项目目录）：ego-browser nodejs < x_search.js
 // 产出：runs/YYYY-MM-DD-xsearch.json
 //
-// 默认 10 个关键词，查询条件：lang:en filter:links min_faves:300 since:<24小时前的日期>，
-// 按「热门」排序（f=top）。X 的搜索结果页首屏只渲染几条，这里滚动累积到 20 条；每条含正文、作者、
+// 默认 5 个关键词（含成人内容多的词已去掉），查询条件：lang:en filter:links
+// min_faves:300 since:<24小时前的日期>，并排除成人站点词；按「热门」排序（f=top）。
+// X 的搜索结果页首屏只渲染几条，这里滚动累积到 20 条；每条含正文、作者、
 // 互动数、时间、以及解析后的外链 URL（t.co → 最终地址）。
 
 const fs = await import("node:fs/promises");
 
 const ROOT = "/Volumes/workspace/5-MyRadar/Twitter-Trend-Radar";
 const KEYWORDS = [
-  "just launched", "just shipped", "introducing",
-  "we built", "now live", "launching today",
-  "side project", "just released", "we made", "built with",
+  "we built", "just shipped", "side project", "built with", "launching today",
+];
+// 排除成人内容词
+const EXCLUDE = [
+  "onlyfans", "fansly", "clips4sale", "faphouse", "justforfans", "fanvue",
+  "porn", "nsfw", "xxx",
 ];
 const MIN_FAVES = 300;
 const TARGET = 20;       // 每个词最多收 20 条（和 AISA 以前一页返回 20 条同量级）
@@ -27,7 +31,8 @@ const sinceStr = new Date(now.getTime() - 24 * 3600 * 1000).toISOString().slice(
 function makeQuery(kw) {
   let q = kw;
   if (kw.includes(" ") && !kw.includes('"') && !kw.includes(":")) q = `"${kw}"`;
-  return `${q} lang:en filter:links min_faves:${MIN_FAVES} since:${sinceStr}`;
+  const excl = EXCLUDE.map((w) => `-${w}`).join(" ");
+  return `${q} lang:en filter:links min_faves:${MIN_FAVES} since:${sinceStr} ${excl}`;
 }
 
 // 这段在页面里执行：从每个 <article> 读出这一条推文。

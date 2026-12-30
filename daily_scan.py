@@ -2,7 +2,7 @@
 """每日一次的无头扫描（定时任务用）。
 
 搜索走 x_search.js（ego-browser 的 X 网页版搜索，AISA Twitter API 已停服）：
-  - 默认 10 个关键词，每个取热门约 20 条（点赞≥300、仅带链接、近 24 小时）
+  - 默认 5 个关键词，每个取热门约 20 条（点赞≥300、仅带链接、近 24 小时，已排除成人内容词）
   - 跨天去重：以前报告里输出过的推文 id 和域名直接跳过
   - 读 runs/YYYY-MM-DD-xsearch.json；先免费 RDAP 查年龄；
     只有新站（≤30 天）/ 年龄未知 / 平台子域名才查流量
@@ -27,9 +27,7 @@ sys.path.insert(0, HERE)
 import server  # noqa: E402  (导入时读 key 与落盘缓存)
 
 KEYWORDS = [
-    "just launched", "just shipped", "introducing",
-    "we built", "now live", "launching today",
-    "new side project", "just released", "we made", "built with",
+    "we built", "just shipped", "side project", "built with", "launching today",
 ]
 MIN_FAVES = 300
 MAX_AGE_DAYS = 0
